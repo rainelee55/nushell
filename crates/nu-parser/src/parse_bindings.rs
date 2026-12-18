@@ -1,5 +1,6 @@
 use crate::{
     lex_once::lex_span,
+    lite_parser::lite_parse,
     parse_block,
     parse_helpers::{garbage_pipeline, trim_quotes},
     parse_patterns::check_binding_type,
@@ -12,11 +13,58 @@ use crate::{
 use log::trace;
 use nu_protocol::{
     ParseError, Span, Type, Value, VarId,
-    ast::{Argument, Call, Expr, Expression, MatchPattern, Pipeline},
+    ast::{Argument, Block, Call, Expr, Expression, MatchPattern, Pipeline},
     engine::StateWorkingSet,
     eval_const::eval_constant,
 };
 use std::{collections::HashMap, sync::Arc};
+
+/// Parse the right-hand side of a `let`, `mut`, or `const` binding.
+///
+/// Inside `(...)` subexpressions, newlines act as whitespace in the outer lex, so
+/// `mut m = ""\n$m` arrives as a single command's RHS. Re-lexing with EOL intact splits it
+/// into multiple lite pipelines; diagnose the missing `;` instead of parsing `$m` as part
+/// of the RHS (which otherwise reports a misleading `Variable not found`).
+fn parse_binding_rvalue(
+    working_set: &mut StateWorkingSet,
+    rvalue_spans: &[Span],
+    input_type: Option<&Type>,
+) -> (Block, Span) {
+    let rvalue_span = Span::concat(rvalue_spans);
+    let (mut tokens, parse_error) = lex_span(working_set, rvalue_span, &[], &[], false);
+    if let Some(parse_error) = parse_error {
+        working_set.error(parse_error);
+    }
+
+    let (lite_block, _) = lite_parse(&tokens, working_set);
+    let effective_span = if lite_block.block.len() > 1
+        && let Some(second_start) = lite_block.block[1]
+            .commands
+            .first()
+            .and_then(|cmd| cmd.parts.first().copied())
+    {
+        working_set.error(ParseError::LabeledErrorWithHelp {
+            error: "Missing `;` after variable declaration in `(...)`".into(),
+            label: "add `;` before this statement".into(),
+            help: "Newlines do not separate statements inside `(...)`. Add `;` at the end of the previous statement.".into(),
+            span: second_start,
+        });
+        tokens.retain(|tok| tok.span.end <= second_start.start);
+        Span::new(rvalue_span.start, second_start.start)
+    } else {
+        rvalue_span
+    };
+
+    let block = parse_block(
+        working_set,
+        &tokens,
+        effective_span,
+        false,
+        true,
+        input_type,
+    );
+    (block, effective_span)
+}
 
 // TODO: handle pipeline input type based inference
 pub fn parse_let(
@@ -31,21 +79,8 @@ pub fn parse_let(
             for span in spans.iter().enumerate() {
                 let item = working_set.get_span_contents(*span.1);
                 if item == b"=" && spans.len() > (span.0 + 1) && span.0 > 1 {
-                    let (tokens, parse_error) = lex_span(
-                        working_set,
-                        Span::concat(&spans[(span.0 + 1)..]),
-                        &[],
-                        &[],
-                        false,
-                    );
-
-                    if let Some(parse_error) = parse_error {
-                        working_set.error(parse_error)
-                    }
-
-                    let rvalue_span = Span::concat(&spans[(span.0 + 1)..]);
-                    let rvalue_block =
-                        parse_block(working_set, &tokens, rvalue_span, false, true, input_type);
+                    let (rvalue_block, rvalue_span) =
+                        parse_binding_rvalue(working_set, &spans[(span.0 + 1)..], input_type);
 
                     let output_type = match rvalue_block.pipelines.as_slice() {
                         [pipeline] if let Some(input) = input_type => {
@@ -164,15 +199,9 @@ pub fn parse_const(
             for span in spans.iter().enumerate() {
                 let item = working_set.get_span_contents(*span.1);
                 if item == b"=" && spans.len() > (span.0 + 1) && span.0 > 1 {
-                    let rvalue_span = Span::concat(&spans[(span.0 + 1)..]);
-
-                    let (rvalue_tokens, rvalue_error) =
-                        lex_span(working_set, rvalue_span, &[], &[], false);
-                    working_set.parse_errors.extend(rvalue_error);
-
                     trace!("parsing: const right-hand side subexpression");
-                    let rvalue_block =
-                        parse_block(working_set, &rvalue_tokens, rvalue_span, false, true, None);
+                    let (rvalue_block, rvalue_span) =
+                        parse_binding_rvalue(working_set, &spans[(span.0 + 1)..], None);
                     let rvalue_ty = rvalue_block.output_type();
                     let rvalue_block_id = working_set.add_block(Arc::new(rvalue_block));
                     let rvalue = Expression::new(
@@ -376,21 +405,8 @@ pub fn parse_mut(working_set: &mut StateWorkingSet, spans: &[Span]) -> Pipeline 
             for span in spans.iter().enumerate() {
                 let item = working_set.get_span_contents(*span.1);
                 if item == b"=" && spans.len() > (span.0 + 1) && span.0 > 1 {
-                    let (tokens, parse_error) = lex_span(
-                        working_set,
-                        Span::concat(&spans[(span.0 + 1)..]),
-                        &[],
-                        &[],
-                        false,
-                    );
-
-                    if let Some(parse_error) = parse_error {
-                        working_set.error(parse_error);
-                    }
-
-                    let rvalue_span = Span::concat(&spans[(span.0 + 1)..]);
-                    let rvalue_block =
-                        parse_block(working_set, &tokens, rvalue_span, false, true, None);
+                    let (rvalue_block, rvalue_span) =
+                        parse_binding_rvalue(working_set, &spans[(span.0 + 1)..], None);
 
                     let output_type = rvalue_block.output_type();
 

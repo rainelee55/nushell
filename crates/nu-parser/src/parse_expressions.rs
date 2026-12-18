@@ -205,6 +205,18 @@ fn parse_list_expression_lexed(
 
     if !output.block.is_empty() {
         for mut command in output.block.remove(0).commands {
+            if matches!(items, ListItems::Values(_))
+                && let Some((decl_span, kw)) = find_var_decl_in_list(working_set, &command.parts)
+            {
+                working_set.error(ParseError::LabeledErrorWithHelp {
+                    error: "Variable declarations are not allowed inside lists".into(),
+                    label: format!("`{kw}` cannot be used inside a list"),
+                    help: "A list `[...]` holds values, not statements. Declare variables before the list or wrap statements in `{ ... }` or `(...)` with `;`.".into(),
+                    span: decl_span,
+                });
+                return garbage(working_set, span);
+            }
+
             let mut spans_idx = 0;
 
             while spans_idx < command.parts.len() {
@@ -272,6 +284,53 @@ fn parse_list_expression_lexed(
             Type::Any
         })),
     )
+}
+
+fn find_var_decl_in_list<'a>(
+    working_set: &'a StateWorkingSet,
+    parts: &[Span],
+) -> Option<(Span, &'a str)> {
+    for (idx, &kw_span) in parts.iter().enumerate() {
+        let kw = match working_set.get_span_contents(kw_span) {
+            b"let" => "let",
+            b"mut" => "mut",
+            b"const" => "const",
+            _ => continue,
+        };
+        let Some(&name_span) = parts.get(idx + 1) else {
+            continue;
+        };
+        let name = working_set.get_span_contents(name_span);
+        if name == b"=" {
+            continue;
+        }
+        let eq_idx = if parts
+            .get(idx + 2)
+            .is_some_and(|&s| working_set.get_span_contents(s) == b"=")
+        {
+            Some(idx + 2)
+        } else if name.ends_with(b":")
+            && parts
+                .get(idx + 3)
+                .is_some_and(|&s| working_set.get_span_contents(s) == b"=")
+        {
+            Some(idx + 3)
+        } else if parts
+            .get(idx + 2)
+            .is_some_and(|&s| working_set.get_span_contents(s) == b":")
+            && parts
+                .get(idx + 4)
+                .is_some_and(|&s| working_set.get_span_contents(s) == b"=")
+        {
+            Some(idx + 4)
+        } else {
+            None
+        };
+        if let Some(eq_idx) = eq_idx {
+            return Some((kw_span.merge(parts[eq_idx]), kw));
+        }
+    }
+    None
 }
 
 fn parse_table_row(

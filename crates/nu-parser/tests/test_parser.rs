@@ -6234,3 +6234,73 @@ fn invalid_name_error_label_and_help(
     assert_eq!(actual_label, label);
     assert_eq!(actual_help, help);
 }
+
+#[rstest]
+#[case::mut_in_parens("(\n    mut m = \"\"\n    $m\n)")]
+#[case::let_in_parens("(\n    let x = 10\n    $x\n)")]
+#[case::const_in_parens("(\n    const x = 10\n    $x\n)")]
+fn var_decl_in_parens_without_semicolon_hints_at_semicolon(#[case] source: &str) {
+    let mut engine_state = EngineState::new();
+    let mut working_set = StateWorkingSet::new(&engine_state);
+    working_set.add_decl(Box::new(Let));
+    working_set.add_decl(Box::new(Mut));
+    working_set.add_decl(Box::new(Const));
+    let _ = engine_state.merge_delta(working_set.render());
+
+    let mut working_set = StateWorkingSet::new(&engine_state);
+    let _ = parse(&mut working_set, None, source.as_bytes(), false);
+
+    assert!(
+        matches!(
+            working_set.parse_errors.as_slice(),
+            [ParseError::LabeledErrorWithHelp { error, .. }]
+                if error.contains("`;`")
+        ),
+        "unexpected parse errors for `{source}`: {:?}",
+        working_set.parse_errors
+    );
+}
+
+#[rstest]
+#[case::mut_in_list("[\n    mut m = \"\"\n    $m\n]")]
+#[case::let_in_list("[let x = 10, $x]")]
+#[case::typed_let_in_list("[let x: int = 10]")]
+#[case::const_in_list("[const x = 10]")]
+fn var_decl_in_list_produces_helpful_error(#[case] source: &str) {
+    let engine_state = EngineState::new();
+    let mut working_set = StateWorkingSet::new(&engine_state);
+    let _ = parse(&mut working_set, None, source.as_bytes(), false);
+
+    assert!(
+        matches!(
+            working_set.parse_errors.as_slice(),
+            [ParseError::LabeledErrorWithHelp { error, .. }]
+                if error.contains("inside lists")
+        ),
+        "unexpected parse errors for `{source}`: {:?}",
+        working_set.parse_errors
+    );
+}
+
+#[test]
+fn var_decl_in_parens_with_semicolon_parses_cleanly() {
+    let mut engine_state = EngineState::new();
+    let mut working_set = StateWorkingSet::new(&engine_state);
+    working_set.add_decl(Box::new(Let));
+    working_set.add_decl(Box::new(Mut));
+    let _ = engine_state.merge_delta(working_set.render());
+
+    let mut working_set = StateWorkingSet::new(&engine_state);
+    let _ = parse(
+        &mut working_set,
+        None,
+        b"(\n    mut m = \"\";\n    $m\n)",
+        false,
+    );
+
+    assert!(
+        working_set.parse_errors.is_empty(),
+        "unexpected parse errors: {:?}",
+        working_set.parse_errors
+    );
+}
