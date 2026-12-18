@@ -828,6 +828,18 @@ pub enum ParseError {
         )
     )]
     MissingSpaceBeforeBlock(#[label("add a space before this block")] Span),
+
+    /// Two tokens were written without a separating space around `{` or `}`, e.g. `if true{ ... }`,
+    /// `timeit{ ... }`, or `if true { ... }else { ... }`.
+    #[error("Missing space {context}.")]
+    #[diagnostic(code(nu::parser::missing_space), help("{help}"))]
+    MissingSpace {
+        context: String,
+        label: String,
+        help: String,
+        #[label("{label}")]
+        span: Span,
+    },
 }
 
 impl ParseError {
@@ -1037,6 +1049,7 @@ impl ParseError {
             ParseError::AssignmentRequiresMutableVar(s) => *s,
             ParseError::AttributeRequiresDefinition(s) => *s,
             ParseError::MissingSpaceBeforeBlock(s) => *s,
+            ParseError::MissingSpace { span, .. } => *span,
             ParseError::KeywordShadowModuleMain(_, s) => *s,
         }
     }

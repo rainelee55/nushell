@@ -6234,3 +6234,80 @@ fn invalid_name_error_label_and_help(
     assert_eq!(actual_label, label);
     assert_eq!(actual_help, help);
 }
+
+#[rstest]
+#[case::if_cond_before_block(r#"if true{ "t" } else { "f" }"#, 7)]
+#[case::if_cond_no_else(r#"if true{ "t" }"#, 7)]
+#[case::if_paren_cond_before_block(r#"if (true){ "t" } else { "f" }"#, 9)]
+#[case::if_after_then_block(r#"if true { "t" }else { "f" }"#, 15)]
+#[case::if_else_before_block(r#"if true { "t" } else{ "f" }"#, 20)]
+#[case::try_before_block("try{ 1 }", 3)]
+#[case::try_after_block("try { 1 }catch { 2 }", 9)]
+#[case::try_catch_before_block("try { 1 } catch{ 2 }", 15)]
+#[case::match_before_block("match 1{ 1 => 2 }", 7)]
+#[case::command_before_closure(r#"timeit{ "foo" }"#, 6)]
+fn missing_space_around_brace_is_reported(#[case] source: &str, #[case] expected_pos: usize) {
+    #[derive(Clone)]
+    struct TimeitMocked;
+    impl Command for TimeitMocked {
+        fn name(&self) -> &str {
+            "timeit"
+        }
+        fn signature(&self) -> Signature {
+            Signature::build("timeit").required("block", SyntaxShape::Closure(None), "block")
+        }
+        fn description(&self) -> &str {
+            "mock timeit"
+        }
+        fn run(
+            &self,
+            _: &EngineState,
+            _: &mut Stack,
+            _: &nu_protocol::engine::Call,
+            _: nu_protocol::PipelineData,
+        ) -> Result<nu_protocol::PipelineData, nu_protocol::ShellError> {
+            Ok(nu_protocol::PipelineData::empty())
+        }
+    }
+
+    let mut engine_state = EngineState::new();
+    let mut working_set = StateWorkingSet::new(&engine_state);
+    working_set.add_decl(Box::new(IfMocked));
+    working_set.add_decl(Box::new(TryMocked));
+    working_set.add_decl(Box::new(MatchMocked));
+    working_set.add_decl(Box::new(TimeitMocked));
+    let _ = engine_state.merge_delta(working_set.render());
+
+    let mut working_set = StateWorkingSet::new(&engine_state);
+    let _ = parse(&mut working_set, None, source.as_bytes(), false);
+
+    assert!(
+        matches!(
+            working_set.parse_errors.as_slice(),
+            [ParseError::MissingSpace { span, .. }]
+                if *span == Span::new(expected_pos, expected_pos + 1)
+        ),
+        "unexpected parse errors for `{source}`: {:?}",
+        working_set.parse_errors
+    );
+}
+
+#[rstest]
+#[case::record_cell_path(r#"if { a: true }.a { "t" }"#)]
+#[case::quoted_braces(r#"if ("a{b}" == "a{b}") { "t" }"#)]
+#[case::nested_closure_in_paren(r#"if (true) { "t" } else { "f" }"#)]
+fn valid_braces_in_if_do_not_trigger_missing_space(#[case] source: &str) {
+    let mut engine_state = EngineState::new();
+    let mut working_set = StateWorkingSet::new(&engine_state);
+    working_set.add_decl(Box::new(IfMocked));
+    let _ = engine_state.merge_delta(working_set.render());
+
+    let mut working_set = StateWorkingSet::new(&engine_state);
+    let _ = parse(&mut working_set, None, source.as_bytes(), false);
+
+    assert!(
+        working_set.parse_errors.is_empty(),
+        "unexpected parse errors for `{source}`: {:?}",
+        working_set.parse_errors
+    );
+}

@@ -18,7 +18,7 @@ use nu_protocol::{
     engine::{CommandType, ExampleRecheck, StateWorkingSet, longest_decl_name},
     ir::LIST_SPREAD_HINT,
 };
-use std::str;
+use std::{borrow::Cow, str};
 
 /// Return type of `check_call`
 #[derive(Debug, PartialEq, Eq)]
@@ -1474,6 +1474,9 @@ pub fn parse_internal_call(
         working_set.enter_scope();
     }
 
+    let spans = split_glued_braces(working_set, &signature, spans);
+    let spans = spans.as_ref();
+
     // After alias resolution, call.decl_id names the aliased command.
     let is_known_external = working_set.get_decl(call.decl_id).is_known_external();
     let allow_null_flag_value = !is_known_external;
@@ -2187,63 +2190,13 @@ pub fn parse_call(
             }
         }
 
-        let decl = working_set.get_decl(decl_id);
-
-        let parsed_call = if let Some(alias) = decl.as_alias() {
-            if let Expression {
-                expr: Expr::ExternalCall(head, args),
-                span: _,
-                span_id: _,
-                ty,
-            } = &alias.clone().wrapped_call
-            {
-                trace!("parsing: alias of external call");
-
-                let mut head = head.clone();
-                head.span = Span::concat(&resolution_spans[cmd_start..pos]); // replacing the spans preserves syntax highlighting
-
-                let mut final_args = args.clone().into_vec();
-                for arg_span in &resolution_spans[pos..] {
-                    let arg = parse_external_arg(working_set, *arg_span);
-                    final_args.push(arg);
-                }
-
-                let expression = Expression::new(
-                    working_set,
-                    Expr::ExternalCall(head, final_args.into()),
-                    Span::concat(spans),
-                    ty.clone(),
-                );
-
-                return expression;
-            } else {
-                trace!("parsing: alias of internal call");
-                parse_internal_call(
-                    working_set,
-                    Span::concat(&resolution_spans[cmd_start..pos]),
-                    &resolution_spans[pos..],
-                    decl_id,
-                    ArgumentParsingLevel::Full,
-                    input_type,
-                )
-            }
-        } else {
-            trace!("parsing: internal call");
-            parse_internal_call(
-                working_set,
-                Span::concat(&resolution_spans[cmd_start..pos]),
-                &resolution_spans[pos..],
-                decl_id,
-                ArgumentParsingLevel::Full,
-                input_type,
-            )
-        };
-
-        Expression::new(
+        parse_resolved_call(
             working_set,
-            Expr::Call(parsed_call.call),
+            decl_id,
+            Span::concat(&resolution_spans[cmd_start..pos]),
+            &resolution_spans[pos..],
             call_span,
-            parsed_call.output,
+            input_type,
         )
     } else {
         if call_sigil == Some(b'%') {
@@ -2275,6 +2228,23 @@ pub fn parse_call(
         }
         trace!("parsing: external call");
 
+        if call_sigil.is_none()
+            && let Some((decl_id, cmd_span, rest_span)) =
+                split_glued_command_brace(working_set, spans[0])
+        {
+            let mut arg_spans = Vec::with_capacity(spans.len());
+            arg_spans.push(rest_span);
+            arg_spans.extend_from_slice(&spans[1..]);
+            return parse_resolved_call(
+                working_set,
+                decl_id,
+                cmd_span,
+                &arg_spans,
+                call_span,
+                input_type,
+            );
+        }
+
         // `else` is only a keyword inside an `if` call. Reaching here without `^` means it
         // follows the closing `}` on a new line or after a `;`.
         if working_set.get_span_contents(spans[0]) == b"else" {
@@ -2283,6 +2253,326 @@ pub fn parse_call(
 
         // Otherwise, try external command
         parse_external_call(working_set, spans, call_span)
+    }
+}
+
+fn parse_resolved_call(
+    working_set: &mut StateWorkingSet,
+    decl_id: DeclId,
+    cmd_span: Span,
+    arg_spans: &[Span],
+    call_span: Span,
+    input_type: Option<&Type>,
+) -> Expression {
+    let decl = working_set.get_decl(decl_id);
+
+    let parsed_call = if let Some(alias) = decl.as_alias() {
+        if let Expression {
+            expr: Expr::ExternalCall(head, args),
+            span: _,
+            span_id: _,
+            ty,
+        } = &alias.clone().wrapped_call
+        {
+            trace!("parsing: alias of external call");
+
+            let mut head = head.clone();
+            head.span = cmd_span; // replacing the spans preserves syntax highlighting
+
+            let mut final_args = args.clone().into_vec();
+            for arg_span in arg_spans {
+                let arg = parse_external_arg(working_set, *arg_span);
+                final_args.push(arg);
+            }
+
+            return Expression::new(
+                working_set,
+                Expr::ExternalCall(head, final_args.into()),
+                call_span,
+                ty.clone(),
+            );
+        } else {
+            trace!("parsing: alias of internal call");
+            parse_internal_call(
+                working_set,
+                cmd_span,
+                arg_spans,
+                decl_id,
+                ArgumentParsingLevel::Full,
+                input_type,
+            )
+        }
+    } else {
+        trace!("parsing: internal call");
+        parse_internal_call(
+            working_set,
+            cmd_span,
+            arg_spans,
+            decl_id,
+            ArgumentParsingLevel::Full,
+            input_type,
+        )
+    };
+
+    Expression::new(
+        working_set,
+        Expr::Call(parsed_call.call),
+        call_span,
+        parsed_call.output,
+    )
+}
+
+fn shape_expects_brace_or_keyword(shape: &SyntaxShape) -> bool {
+    match shape {
+        SyntaxShape::Block
+        | SyntaxShape::Closure(_)
+        | SyntaxShape::MatchBlock
+        | SyntaxShape::Keyword(_, _) => true,
+        SyntaxShape::OneOf(shapes) => shapes.iter().any(shape_expects_brace_or_keyword),
+        _ => false,
+    }
+}
+
+fn signature_expects_brace_or_keyword(sig: &Signature) -> bool {
+    let has_sig = sig
+        .required_positional
+        .iter()
+        .chain(&sig.optional_positional)
+        .any(|pos| matches!(pos.shape, SyntaxShape::Signature));
+    if has_sig {
+        return false;
+    }
+    sig.required_positional
+        .iter()
+        .chain(&sig.optional_positional)
+        .chain(sig.rest_positional.iter())
+        .any(|pos| shape_expects_brace_or_keyword(&pos.shape))
+}
+
+fn collect_alpha_keywords<'a>(shape: &'a SyntaxShape, out: &mut Vec<&'a [u8]>) {
+    match shape {
+        SyntaxShape::Keyword(kw, inner) => {
+            if !kw.is_empty() && kw.iter().all(u8::is_ascii_alphabetic) {
+                out.push(kw.as_slice());
+            }
+            collect_alpha_keywords(inner, out);
+        }
+        SyntaxShape::OneOf(shapes) => {
+            for inner in shapes {
+                collect_alpha_keywords(inner, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn token_close_of(working_set: &StateWorkingSet, span: Span) -> Option<usize> {
+    if let Some(table) = crate::lex_once::find_bracket_table(working_set, span) {
+        return table.close_of(span.start);
+    }
+    let bytes = working_set.get_span_contents(span);
+    crate::lex_once::record_bracket_table(bytes, span.start, &[], &[], false)
+        .1
+        .close_of(span.start)
+}
+
+/// Find the first top-level `{` at index > 0 inside a non-quoted, non-brace token,
+/// skipping quoted substrings and `(...)`/`[...]` groups.
+fn find_top_level_brace(bytes: &[u8]) -> Option<usize> {
+    if matches!(
+        bytes.first(),
+        None | Some(b'\'' | b'"' | b'`' | b'{' | b'(' | b'[')
+    ) || bytes.starts_with(b"$\"")
+        || bytes.starts_with(b"$'")
+        || bytes.starts_with(b"r#")
+    {
+        return None;
+    }
+
+    let mut i = 0;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if q == b'"' && b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' | b'`' => quote = Some(b),
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'{' if i > 0 && paren_depth == 0 && bracket_depth == 0 => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_glued_command_brace(
+    working_set: &mut StateWorkingSet,
+    head_span: Span,
+) -> Option<(DeclId, Span, Span)> {
+    let bytes = working_set.get_span_contents(head_span);
+    let brace_idx = find_top_level_brace(bytes)?;
+    let prefix = &bytes[..brace_idx];
+    let decl_id = working_set.find_decl(prefix)?;
+
+    let cmd_name = String::from_utf8_lossy(prefix);
+    let brace_span = Span::new(head_span.start + brace_idx, head_span.start + brace_idx + 1);
+    working_set.error(ParseError::MissingSpace {
+        context: format!("between `{cmd_name}` and `{{`"),
+        label: "add a space before `{`".into(),
+        help: format!("add a space before the block or closure: `{cmd_name} {{ ... }}`"),
+        span: brace_span,
+    });
+
+    Some((
+        decl_id,
+        Span::new(head_span.start, head_span.start + brace_idx),
+        Span::new(head_span.start + brace_idx, head_span.end),
+    ))
+}
+
+fn split_glued_braces<'a>(
+    working_set: &mut StateWorkingSet,
+    signature: &Signature,
+    spans: &'a [Span],
+) -> Cow<'a, [Span]> {
+    if !signature_expects_brace_or_keyword(signature) {
+        return Cow::Borrowed(spans);
+    }
+
+    let might_have_glued = spans.iter().any(|&span| {
+        let bytes = working_set.get_span_contents(span);
+        (bytes.contains(&b'{') || bytes.contains(&b'}'))
+            && !(bytes.starts_with(b"{") && bytes.ends_with(b"}"))
+    });
+    if !might_have_glued {
+        return Cow::Borrowed(spans);
+    }
+
+    let mut keywords = Vec::new();
+    for pos in signature
+        .required_positional
+        .iter()
+        .chain(&signature.optional_positional)
+        .chain(signature.rest_positional.iter())
+    {
+        collect_alpha_keywords(&pos.shape, &mut keywords);
+    }
+
+    let mut out = Vec::with_capacity(spans.len());
+    let mut changed = false;
+
+    for (idx, &orig_span) in spans.iter().enumerate() {
+        let next_bytes = spans
+            .get(idx + 1)
+            .map(|&s| working_set.get_span_contents(s));
+        let next_is_boundary = match next_bytes {
+            None => true,
+            Some(nb) => keywords
+                .iter()
+                .any(|&kw| nb == kw || (nb.starts_with(kw) && nb.get(kw.len()) == Some(&b'{'))),
+        };
+
+        let mut cur = orig_span;
+        loop {
+            let bytes = working_set.get_span_contents(cur);
+
+            // `{ ... }else` / `{ ... }catch`
+            if bytes.starts_with(b"{")
+                && !bytes.ends_with(b"}")
+                && let Some(close) = token_close_of(working_set, cur)
+                && close + 1 < cur.end
+            {
+                let suffix = &bytes[(close - cur.start) + 1..];
+                if !suffix.starts_with(b".") && !suffix.starts_with(b"?") {
+                    let suffix_word = String::from_utf8_lossy(suffix);
+                    let word_part = suffix_word.split('{').next().unwrap_or(&suffix_word);
+                    working_set.error(ParseError::MissingSpace {
+                        context: "after `}`".into(),
+                        label: format!("add a space before `{word_part}`"),
+                        help: format!("add a space after `}}`: `}} {word_part} ...`"),
+                        span: Span::new(close + 1, close + 2),
+                    });
+                    out.push(Span::new(cur.start, close + 1));
+                    cur = Span::new(close + 1, cur.end);
+                    changed = true;
+                    continue;
+                }
+            }
+
+            // `else{ ... }` / `catch{ ... }`
+            if let Some(&kw) = keywords
+                .iter()
+                .find(|&&kw| bytes.starts_with(kw) && bytes.get(kw.len()) == Some(&b'{'))
+            {
+                let kw_str = String::from_utf8_lossy(kw);
+                working_set.error(ParseError::MissingSpace {
+                    context: format!("between `{kw_str}` and `{{`"),
+                    label: "add a space before `{`".into(),
+                    help: format!("add a space after `{kw_str}`: `{kw_str} {{ ... }}`"),
+                    span: Span::new(cur.start + kw.len(), cur.start + kw.len() + 1),
+                });
+                out.push(Span::new(cur.start, cur.start + kw.len()));
+                cur = Span::new(cur.start + kw.len(), cur.end);
+                changed = true;
+                continue;
+            }
+
+            // `($cond){ ... }` / `[1 2]{ ... }`
+            if matches!(bytes.first(), Some(b'(' | b'['))
+                && let Some(close) = token_close_of(working_set, cur)
+                && bytes.get((close - cur.start) + 1) == Some(&b'{')
+            {
+                working_set.error(ParseError::MissingSpace {
+                    context: "before `{`".into(),
+                    label: "add a space before `{`".into(),
+                    help: "add a space before the block or closure: `... { ... }`".into(),
+                    span: Span::new(close + 1, close + 2),
+                });
+                out.push(Span::new(cur.start, close + 1));
+                cur = Span::new(close + 1, cur.end);
+                changed = true;
+                continue;
+            }
+
+            // `true{ "t" }` / `$x{ ... }` right before a keyword or end of call
+            if next_is_boundary && let Some(brace_rel) = find_top_level_brace(bytes) {
+                working_set.error(ParseError::MissingSpace {
+                    context: "before `{`".into(),
+                    label: "add a space before `{`".into(),
+                    help: "add a space before the block or closure: `... { ... }`".into(),
+                    span: Span::new(cur.start + brace_rel, cur.start + brace_rel + 1),
+                });
+                out.push(Span::new(cur.start, cur.start + brace_rel));
+                cur = Span::new(cur.start + brace_rel, cur.end);
+                changed = true;
+                continue;
+            }
+
+            out.push(cur);
+            break;
+        }
+    }
+
+    if changed {
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(spans)
     }
 }
 
