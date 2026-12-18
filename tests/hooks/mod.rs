@@ -459,6 +459,25 @@ fn command_not_found_hook_list_output_becomes_help(#[case] hook: &str) -> Result
     Ok(())
 }
 
+#[test]
+fn command_not_found_defaults_to_empty_list_and_supports_append_assign() -> Result {
+    let mut tester = test();
+    let () = tester
+        .run("$env.config.hooks.command_not_found | describe")
+        .expect_value_eq("list<any>")?;
+    let () = tester
+        .run("$env.config.hooks.command_not_found")
+        .expect_value_eq(Value::list(Vec::new(), Span::test_data()))?;
+    let err = tester
+        .run("$env.config.hooks.command_not_found ++= [{|cmd| $'($cmd) appended' }]; ferris_is_not_here")
+        .expect_shell_error()?;
+    pretty_assertions::assert_matches!(
+        err,
+        ShellError::ExternalCommand { help, .. } if help == "ferris_is_not_here appended"
+    );
+    Ok(())
+}
+
 // A failure inside a hook reaches the REPL in `$env.LAST_EXIT_CODE`, also when the hook catches it.
 // A hook with no failures leaves the code alone, and an assignment is kept. The tester doesn't set
 // the code itself, so each case starts from 3.

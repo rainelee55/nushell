@@ -23,7 +23,7 @@ impl Hooks {
             pre_execution: Vec::new(),
             env_change: HashMap::new(),
             display_output: Some(Value::string(Self::DEFAULT_DISPLAY_OUTPUT, Span::unknown())),
-            command_not_found: None,
+            command_not_found: Some(Value::list(Vec::new(), Span::unknown())),
         }
     }
 }
@@ -144,6 +144,15 @@ mod tests {
                 .lines()
                 .any(|line| line.trim() == expected),
             "doc_config.nu must define `{expected}`"
+        );
+    }
+
+    #[test]
+    fn default_command_not_found_is_empty_list() {
+        let hooks = Hooks::new();
+        assert_eq!(
+            hooks.command_not_found,
+            Some(Value::list(Vec::new(), Span::unknown()))
         );
     }
 }
