@@ -36,3 +36,20 @@ fn skip_module_load_does_not_parse_std() {
         "execute parse of `use std/iter` must load the module"
     );
 }
+
+#[test]
+fn skip_module_load_skips_reading_sourced_file() {
+    let engine = nu_command::add_shell_command_context(nu_cmd_lang::create_default_context());
+    let mut skip = StateWorkingSet::new(&engine);
+    skip.skip_module_load = true;
+    parse(&mut skip, None, b"source /dev/random", false);
+    assert!(
+        skip.parse_errors.is_empty(),
+        "highlight parse should not read or fail on `/dev/random`: {:?}",
+        skip.parse_errors
+    );
+    assert!(
+        skip.skipped_module_load,
+        "skip_module_load should mark skipped_module_load when skipping `source`"
+    );
+}

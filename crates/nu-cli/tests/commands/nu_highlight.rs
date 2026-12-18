@@ -43,6 +43,13 @@ fn nu_highlight_use_std_is_not_garbage() -> Result {
 }
 
 #[test]
+fn nu_highlight_source_dev_random_does_not_hang() -> Result {
+    test()
+        .run("'source /dev/random' | nu-highlight | ansi strip")
+        .expect_value_eq("source /dev/random")
+}
+
+#[test]
 fn nu_highlight_not_expr() -> Result {
     test()
         .run("'not false' | nu-highlight | ansi strip")
